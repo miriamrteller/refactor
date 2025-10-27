@@ -1,0 +1,802 @@
+/*
+
+ This is an example piece of backend code that we would like you to refactor.
+ Either in a separate file or by directly marking up this PDF, please go
+ through and make comments about what you would change and why; if you use a
+ separate file, please include line numbers for comments that are specific to
+ a particular piece of code.
+
+ You don't need to identify and correct every instance of every issue; we're
+ interested in seeing how you think about design, how you review code, and
+ what practices you would bring to your own work. Your comments can range
+ from specific code changes you would make to high-level issues you think
+ should be addressed.
+
+ This is an evaluation of your skills and judgement, so please don't run the
+ code through a linter or ChatGPT or ask a friend for help. If you want to
+ Google something specific, that's fine; we don't expect perfect
+ TypeScript fluency or syntax.
+
+We expect that you will spend no more than 30-60 minutes working on this.
+ You may take as long as you want, but please tell us (roughly) how long you
+ spent on it.
+
+ */
+
+ import {forwardRef, Inject, Injectable} from '@nestjs/common';
+ import { InjectRepository } from '@nestjs/typeorm';
+ import {
+ CollectionFlowActionRepository,
+ ICollectionFlowActionRepository,
+ } from './repositories/collection-flow.action.repository';
+ import {
+ CollectionFlowOnRuleRepository,
+ ICollectionFlowOnRuleRespository,
+ } from './repositories/collection-flow.onrule.repository';
+ import { CollectionFlowRepository, ICollectionFlowRepository } from
+ './repositories/collection-flow.repository';
+ import {
+ COLLECTION_FLOW_STATUS,
+ EBatchStatus,
+ EBatchType,
+ ECollectionFlowActions,
+ ECollectionHistoryType, EFunctionsActions,
+ELetterStatus,
+ETemplateType,
+ ETransactionEffectiveDateStatus,
+IBatch,
+ ICollectionFlow,
+ ICollectionFlowAction,
+ ICollectionFlowDTO,
+ ICollectionFlowExecutedAction,
+ ICollectionFlowOnRule,
+ ICollectionHistory,
+ ICollectionStatementMessage,
+ ICollectionTask,
+ ICollectionTaskCalledResidentDTO,
+ ICollectionTaskChangeEscalationDTO, ICollectionTaskPostponeDTO,
+ ICollectionTaskSendMailDTO,
+ ICollectionTasksFilters,
+ ICollectionTasksResult,
+ IFacility,
+ IFacilityCollectionFlowsFilters,
+ IFacilityCollectionFlowsResult,
+ IFacilityCollectionSettings,
+ IPayerType, IPaymentTransactionEffectiveDate,
+ IResident,
+ IResidentContact,
+ IResidentPaymentMethod,
+ ITemplate,
+
+ITransactionEffectiveDate,
+ IUser,
+ } from '@zunta/configurations';
+ import { IPayerTypeRepository, PayerTypeRepository } from
+ 'src/facility/payer/payer.repository';
+ import { FacilityRepository, IFacilityRepository } from
+ 'src/facility/facility.repository';
+ import * as uniq from 'lodash.uniq';
+ import * as uniqBy from 'lodash.uniqby';
+ import * as sortBy from 'lodash.sortby';
+ import {
+ ITransactionEffectiveDateRespository,
+ TransactionEffectiveDateRepository,
+ } from 'src/transactions/repositories/transactionEffectiveDate.repository';
+ import { IResidentRepository, ResidentRepository } from
+ 'src/resident/repositories/resident.repository';
+ import {
+ CollectionFlowExecutedActionRepository,
+ ICollectionFlowExecutedActionRepository,
+ } from './repositories/collection-flow.executed.action.repository';
+ import {
+ CollectionStatementMessageRepository,
+ ICollectionStatementMessageRepository,
+ } from './repositories/collection.statement.message.repository';
+ import {
+ IResidentContactRepository,
+ ResidentContactRepository,
+ } from 'src/resident/repositories/resident.contact.repository';
+ import { IUserRepository, UserRepository } from 'src/user/user.repository';
+ import { ITemplateRepository, TemplateRepository } from
+ 'src/template/template.repository';
+ import { CollectionTaskRepository, ICollectionTaskRepository } from
+ './repositories/collection.task.repository';
+ import {
+ CollectionHistoryRepository,
+ ICollectionHistoryRepository,
+ } from './repositories/collection.history.repository';
+ import {
+ FacilityCollectionSettingsRepository,
+ IFacilityCollectionSettingsRepository,
+ } from 'src/facility/facility.collection.settings.repository';
+ import { FileStorageService } from 'src/email/filestorage.service';
+ import { ILetterRepository, LetterRepository } from
+ 'src/statements/repositories/letter.repository';
+ import { CommentsService } from 'src/comments/comments.service';
+ import {
+ IResidentPaymentMethodRepository,
+ ResidentPaymentMethodRepository,
+ } from 'src/resident/repositories/resident.paymentMethod.repository';
+ import {getTransactionDate, isRuleMustBeEffected, plus} from
+ 'src/helpers/trasnsactions';
+ import Locale from '../helpers/Locale';
+ import { fillZeros } from 'src/helpers/formatters';
+ import { PdfGeneratorService } from '../utils/pdfGenerator.service';
+ import {CollectionTask} from './entities/collection.task.entity';
+ import { runCollectionFlow, sendWorkersRequest } from
+ '../helpers/cloudFunctions';
+ import {TransactionsService} from '../transactions/transactions.service';
+ import { ClaimTaskRepository, IClaimTaskRepository } from
+ 'src/claim-flow/repositories/claim-task.repository';
+ import { TransactionEffectiveDateComment } from
+ 'src/transactions/entities/transactionEffectiveDateComment.entity';
+ import { ITransactionEffectiveDateCommentRespository,
+ TrasnsactionEffectiveDateCommentRepository } from
+ 'src/transactions/repositories/transactionEffectiveDateComment.repository';
+
+ // tslint:disable-next-line:no-var-requires
+ const groupBy = require('lodash.groupby');
+
+
+ @Injectable()
+ export class CollectionFlowService {
+ constructor(
+ @InjectRepository(ClaimTaskRepository) private claimTaskRepository:
+ IClaimTaskRepository,
+@InjectRepository(ResidentPaymentMethodRepository) private
+residentPaymentMethodRepository: IResidentPaymentMethodRepository,
+ @Inject(CommentsService) private commentsService: CommentsService,
+@InjectRepository(LetterRepository) private letterRepository:
+ ILetterRepository,
+ @Inject(FileStorageService) private fileStorageService: FileStorageService,
+ @Inject(forwardRef(() => TransactionsService)) private transactionsService:
+ TransactionsService,
+ @Inject(PdfGeneratorService) private pdfGeneratorService:
+ PdfGeneratorService,
+ @InjectRepository(FacilityCollectionSettingsRepository) private
+ facilityCollectionSettingsRepository: IFacilityCollectionSettingsRepository,
+ @InjectRepository(CollectionTaskRepository) private
+ collectionTaskRepository: ICollectionTaskRepository,
+ @InjectRepository(CollectionHistoryRepository) private
+ collectionHistoryRepository: ICollectionHistoryRepository,
+ @InjectRepository(TemplateRepository) private templateRepository:
+ ITemplateRepository,
+ @InjectRepository(UserRepository) private userRepository: IUserRepository,
+ @InjectRepository(ResidentContactRepository) private
+ residentContactRepository: IResidentContactRepository,
+ @InjectRepository(CollectionStatementMessageRepository) private
+ collectionStatementMessageRespository: ICollectionStatementMessageRepository,
+ @InjectRepository(CollectionFlowExecutedActionRepository) private
+ collectionFlowExecutedActionRepository: ICollectionFlowExecutedActionRepository,
+ @InjectRepository(ResidentRepository) private residentRepository:
+ IResidentRepository,
+ @InjectRepository(CollectionFlowActionRepository) private
+ collectionFlowActionRepository: ICollectionFlowActionRepository,
+ @InjectRepository(CollectionFlowOnRuleRepository) private
+ collectionFlowOnRuleRepository: ICollectionFlowOnRuleRespository,
+ @InjectRepository(CollectionFlowRepository) private
+ collectionFlowRepository: ICollectionFlowRepository,
+ @InjectRepository(PayerTypeRepository) private payerTypeRepository:
+ IPayerTypeRepository,
+ @InjectRepository(FacilityRepository) private facilityRepository:
+ IFacilityRepository,
+ @InjectRepository(TransactionEffectiveDateRepository) private
+ transactionEffectiveDateRepository: ITransactionEffectiveDateRespository,
+ ) {
+ }
+
+ async changeCollectionTaskAssignedUser(collectionTaskId: number,
+ assignedUserId: number, facilityId: number, residentId: number, currentUserId:
+ number): Promise<void> {
+ const user: IUser = await this.userRepository.findById(currentUserId);
+ const userNew: IUser = await this.userRepository.findById(assignedUserId);
+ await this.collectionTaskRepository.updateCollectionTask(collectionTaskId, {
+ assignedUser: assignedUserId,
+ });
+ if (facilityId && residentId) {
+ await this.collectionHistoryRepository.createHistory({
+ eventType: 'User assignment change',
+ eventDetail: `Assigned user was changed to ${userNew.firstName ?? ''}
+ ${userNew.lastName ?? ''}`,
+ type: ECollectionHistoryType.COLLECTION,
+00 user: user.id,
+resident: residentId,
+facility: facilityId,
+});
+}
+}
+
+async addManualHistoryNote(residentId: number, userId: number, note: string,
+
+ type?: ECollectionHistoryType): Promise<ICollectionHistory> {
+ const user: IUser = await this.userRepository.findById(userId);
+ const resident: IResident = await
+ this.residentRepository.findResidentById(residentId);
+ const collectionHistory: ICollectionHistory = await
+ this.collectionHistoryRepository.createHistory({
+ eventType: `Note`,
+ eventDetail: `${user.firstName} ${user.lastName} added Note.`,
+ note,
+ type: type ? type : ECollectionHistoryType.MANUAL,
+ user: user.id,
+ resident: residentId,
+ facility: resident.facility,
+ });
+ collectionHistory.user = user;
+ return collectionHistory;
+ }
+
+ async changeResidentEscalation(userData: { fullName: string, id: number },
+ residentId: number, data: ICollectionTaskChangeEscalationDTO, currentUser:
+ number) {
+ await this.collectionTaskRepository.inactivateResidentTasks(residentId);
+ const taskDate: Date = new Date();
+ await this.collectionTaskRepository.createTask({
+ resident: residentId,
+ facility: data.facility,
+ assignedUser: data.assignedUser,
+ taskDate,
+ noteFrom: userData.fullName,
+ noteTime: new Date(),
+ note: `${userData.fullName} ${data.isEscalated ? 'Escalate' :
+ 'Deescalate'}. Comment: ${data.note}`,
+ isEscalated: data.isEscalated,
+ });
+
+ await this.collectionHistoryRepository.createHistory({
+eventType: `${data.isEscalated ? 'Escalate' : 'Deescalate'} Resident`,
+eventDetail: `${userData.fullName} ${data.isEscalated ? 'Escalate' :
+ 'Deescalate'}.`,
+note: data.note,
+ type: ECollectionHistoryType.COLLECTION,
+ user: currentUser,
+ resident: residentId,
+ facility: data.facility,
+ });
+
+ return await this.collectionTaskRepository.getResidentActiveTask(residentId,
+ ['assignedUser']);
+ }
+
+ async postponeCollection(userData: { fullName: string, id: number },
+ residentId: number, data: ICollectionTaskPostponeDTO) {
+   await this.collectionTaskRepository.inactivateResidentTasks(residentId);
+   await this.collectionTaskRepository.createTask({
+ ...data,
+ resident: residentId,
+ facility: data.facility,
+ assignedUser: data.assignedUser,
+ noteFrom: userData.fullName,
+ noteTime: new Date(),
+ note: `This case is postponed until ${new
+ Date(data.taskDate).toLocaleDateString('en-US', { timeZone: 'America/New_York'
+ })} with note: ${data.note}`,
+ isEscalated: false
+ });
+
+ await this.collectionHistoryRepository.createHistory({
+ eventType: `Postpone Resident`,
+ eventDetail: `This case is postponed until ${new
+
+ Date(data.taskDate).toLocaleDateString('en-US', { timeZone: 'America/New_York'
+ })}.`,
+ note: data.note,
+ type: ECollectionHistoryType.COLLECTION,
+ user: userData.id,
+ resident: residentId,
+ facility: data.facility,
+ });
+
+ return await this.collectionTaskRepository.getResidentActiveTask(residentId,
+ ['assignedUser']);
+ }
+
+async takeActionSendMail(
+  userData: { fullName: string, id: number },
+ residentId: number, data: ICollectionTaskSendMailDTO
+ ): Promise<ICollectionTask> {
+ await this.collectionTaskRepository.inactivateResidentTasks(residentId);
+ const facilityCollectionSettings: IFacilityCollectionSettings = await
+ this.facilityCollectionSettingsRepository
+ .getFacilityCollectionSettings(data.facility);
+ const taskDate: Date = new Date(
+ Date.now() + (facilityCollectionSettings ?00 facilityCollectionSettings.attemptContactResidentEvery || 1 : 1) * 2 * 0 * 0
+01 * 1000
+);
+await this.collectionTaskRepository.createTask({
+  resident: residentId,
+facility: data.facility,
+assignedUser: data.assignedUser,
+taskDate,
+contactToCall: data.residentContact,
+noteFrom: userData.fullName,
+ noteTime: new Date(),
+ note: `${userData.fullName} Send Mail.`,
+ isEscalated: false,
+ });
+1
+await this.collectionHistoryRepository.createHistory({
+  eventType: `Send Mail`,
+eventDetail: `${userData.fullName} Send Mail.`,
+user: userData.id,
+type: ECollectionHistoryType.COLLECTION,
+resident: residentId,
+facility: data.facility,
+ });
+
+ return await this.collectionTaskRepository.getResidentActiveTask(residentId,
+ ['assignedUser']);
+ }
+
+ async residentCalled(
+ userData: { fullName: string, id: number }, residentId: number, data:
+ ICollectionTaskCalledResidentDTO
+ ): Promise<ICollectionTask> {
+ await this.collectionTaskRepository.inactivateResidentTasks(residentId);
+ const facilityCollectionSettings: IFacilityCollectionSettings = await
+ this.facilityCollectionSettingsRepository
+ .getFacilityCollectionSettings(data.facility);
+ const taskDate: Date = new Date(
+ Date.now() + (facilityCollectionSettings ? facilityCollectionSettings.attemptContactResidentEvery || 1 : 1) * 2 * 0 * 0
+ * 1000
+ );
+ await this.collectionTaskRepository.createTask({
+ resident: residentId,
+ facility: data.facility,
+assignedUser: data.assignedUser,
+ taskDate,
+ noteFrom: userData.fullName,
+noteTime: new Date(),
+ note: `${userData.fullName} ${data.callAction}. Comment: ${data.note}`,
+ isEscalated: false,
+ });
+1
+ await this.collectionHistoryRepository.createHistory({
+ eventType: `${data.callAction}`,
+ eventDetail: `${data.callAction}.`,
+ note: data.note,
+ type: ECollectionHistoryType.COLLECTION,
+ user: userData.id,
+ resident: residentId,
+ facility: data.facility,
+ });
+1
+ return await this.collectionTaskRepository.getResidentActiveTask(residentId,
+ ['assignedUser']);
+ }
+
+ async scheduleCall(userData: { fullName: string, id: number }, residentId:
+ number, data: Partial<ICollectionTask>): Promise<ICollectionTask> {
+ await this.collectionTaskRepository.inactivateResidentTasks(residentId);
+ await this.collectionTaskRepository.createTask({
+   ...data,
+   resident: residentId,
+ noteFrom: userData.fullName,
+ noteTime: new Date(),
+ note: `A follow up call is scheduled for ${new
+ Date(data.taskDate).toLocaleDateString('en-US', { timeZone: 'America/New_York'
+ })}. Comment: ${data.note}`,
+ isEscalated: false,
+ });
+ // note: `${userData.fullName} scheduled a follow up call for ${new
+ Date(data.taskDate).toLocaleString('en-US', { timeZone: 'America/New_York' })}.
+ Comment: ${data.note}`,
+ await this.collectionHistoryRepository.createHistory({
+ eventType: 'Scheduled Follow Up',
+ eventDetail: `A follow up call is scheduled for ${new
+ Date(data.taskDate).toLocaleDateString('en-US', {timeZone:
+ 'America/New_York'})}.`,
+ note: data.note,
+ type: ECollectionHistoryType.COLLECTION,
+ user: userData.id,
+ resident: residentId,
+ facility: data.facility,
+ });
+ // eventDetail: `${userData.fullName} scheduled a follow up call for ${new
+ Date(data.taskDate).toLocaleString('en-US', { timeZone: 'America/New_York' })}.
+ Comment: ${data.note}`,
+ return await this.collectionTaskRepository.getResidentActiveTask(residentId,
+ ['assignedUser']);
+ }
+
+async getAllCollectionFlows(chainId: number): Promise<ICollectionFlow[]> {
+  const facilities: IFacility[] = await
+ this.facilityRepository.getChainFacilities(chainId);
+ return await
+ this.collectionFlowRepository.getFacilitiesFlows(facilities.map((facility:
+ IFacility) => facility.id));
+ }
+
+ async deleteCollectionFlow(collectionFlowId: number) {
+ const flow = await
+ this.collectionFlowRepository.getFlowById(collectionFlowId);
+ const facilityId = flow.facility as number;
+ await this.payerTypeRepository.resetCollectionFlow(collectionFlowId);
+ await this.collectionFlowRepository.deleteCollectionFlow(collectionFlowId);
+ const facilityCollectionFlowsData = await
+ this.collectionFlowRepository.getFacilityFlows(facilityId, {});
+ if (facilityCollectionFlowsData.total) {
+ // If facility has another flow tasks will be removed after next run
+ await this.runCollectionFlow({ facility: facilityId });
+ } else {
+   await this.collectionTaskRepository.removeTasksByFacility(facilityId);
+   }
+ }
+
+ async updateCollectionFlow(collectionFlowId: number, collectionFlowDTO:
+ ICollectionFlowDTO): Promise<void> {
+ const {
+ flows,
+ collectionFlowName,
+ payerTypes,
+ collectionFlowAmount,
+ } = collectionFlowDTO;
+ const flow = await
+ this.collectionFlowRepository.getFlowById(collectionFlowId);
+ const flowUpdate: Partial<ICollectionFlow> = {
+ flowName: collectionFlowName,
+ collectionFlowAmount: collectionFlowAmount || 0,
+ }
+ if (flow.status === COLLECTION_FLOW_STATUS.UPDATING) {
+ flowUpdate.status = COLLECTION_FLOW_STATUS.REPEAT;
+ }
+
+ await this.collectionFlowRepository.updateFlow(collectionFlowId,
+ flowUpdate);
+await this.payerTypeRepository.resetCollectionFlow(collectionFlowId);
+payerTypes.forEach((payerType: IPayerType) => {
+ payerType.collectionFlow = collectionFlowId;
+});
+ await this.payerTypeRepository.savePayerTypes(payerTypes);
+const existingRules: ICollectionFlowOnRule[] = await
+ this.collectionFlowOnRuleRepository.getFlowRules(collectionFlowId);
+ await this.collectionFlowOnRuleRepository.deleteFlowRules(collectionFlowId);
+ await
+ this.collectionFlowActionRepository.deleteRuleActions(existingRules.map((rule:
+ICollectionFlowOnRule) => rule.id));
+for (const flow of flows) {
+ const ruleData: Partial<ICollectionFlowOnRule> = {
+flowActionType: flow.flowAction,
+ collectionFlow: collectionFlowId,
+timeframe: flow.timeframe,
+};
+const rule: ICollectionFlowOnRule = await
+ this.collectionFlowOnRuleRepository.saveRule(ruleData);
+ await
+ this.collectionFlowActionRepository.saveActions(flow.actions.map((action:
+ Partial<ICollectionFlowAction>, index: number) => ({
+ order: index + 1,
+ template: action.template,
+ collectionFlowOnRule: rule.id,
+ })));
+ }
+
+ runCollectionFlow(flow.facility as number);
+ }
+async createNewCollectionFlow(facilityId: number, collectionFlowDTO:
+ ICollectionFlowDTO): Promise<ICollectionFlow> {
+const {
+ flows,
+collectionFlowName,
+collectionFlowAmount,
+payerTypes,
+ } = collectionFlowDTO;
+
+ const collectionFlow = await this.collectionFlowRepository.saveFlow({
+ facility: facilityId,
+ flowName: collectionFlowName,
+ collectionFlowAmount: collectionFlowAmount || 0
+ });
+ for (const flow of flows) {
+ const ruleData: Partial<ICollectionFlowOnRule> = {
+ flowActionType: flow.flowAction,
+ collectionFlow: collectionFlow.id,
+ timeframe: flow.timeframe,
+};
+const rule: ICollectionFlowOnRule = await
+ this.collectionFlowOnRuleRepository.saveRule(ruleData);
+await
+ this.collectionFlowActionRepository.saveActions(flow.actions.map((action:
+ Partial<ICollectionFlowAction>, index: number) => ({
+00 order: index + 1,
+01 template: action.template,
+collectionFlowOnRule: rule.id,
+})));
+}
+payerTypes.forEach((payerType: IPayerType) => {
+  payerType.collectionFlow = collectionFlow.id;
+});
+await this.payerTypeRepository.savePayerTypes(payerTypes);
+this.runCollectionFlow(collectionFlow);
+ return collectionFlow;
+ }
+
+async getCollectionFlowData(collectionFlowId: number):
+Promise<ICollectionFlowDTO> {
+  const collectionFlow = await
+this.collectionFlowRepository.getFlowById(collectionFlowId);
+const rules = await
+this.collectionFlowOnRuleRepository.getFlowRules(collectionFlowId);
+const flowActions = await
+this.collectionFlowActionRepository.getRulesActions(rules.map((rule:
+ICollectionFlowOnRule) => rule.id));
+ const flowActionsGroupByRule: { [k: string]: ICollectionFlowAction[] } =
+ groupBy(flowActions, 'collectionFlowOnRule');
+ const flows = rules.map((rule: ICollectionFlowOnRule) => ({
+ actions: flowActionsGroupByRule[rule.id] || [],
+ timeframe: rule.timeframe,
+ flowAction: rule.flowActionType,
+ }));
+ const payerTypes = await
+ this.payerTypeRepository.getCollectionFlowPayerTypes(collectionFlowId);
+ return {
+ flows,
+ collectionFlowName: collectionFlow.flowName,
+ collectionFlowAmount: collectionFlow.collectionFlowAmount,
+ payerTypes,
+ };
+ }
+
+ async getFacilityCollectionFlows(
+ facilityId: number,
+ filters: IFacilityCollectionFlowsFilters
+ ): Promise<{ total: number, items: IFacilityCollectionFlowsResult[] }> {
+ let collectionFlows: ICollectionFlow[] = [];
+let total = 0;
+if (filters.payerType) {
+ const availablePayerTypes: IPayerType[] = await
+this.payerTypeRepository.filterFacilityPayerTypesByName(facilityId,
+ filters.payerType);
+ const response: { total: number, collectionFlows: ICollectionFlow[] } =
+ await this.collectionFlowRepository.getFacilityFlows(facilityId, {
+   skip: filters.skip,
+ limit: filters.limit,
+
+ flowName: filters.flowName,
+ }, availablePayerTypes
+ .filter((payerType: IPayerType) => !!payerType.collectionFlow)
+ .map((payerType: IPayerType) => payerType.collectionFlow as number));
+ total = response.total;
+ collectionFlows = response.collectionFlows;
+ } else {
+   const response: { total: number, collectionFlows: ICollectionFlow[] } =
+   await this.collectionFlowRepository.getFacilityFlows(facilityId, {
+ skip: filters.skip,
+ limit: filters.limit,
+ flowName: filters.flowName,
+ });
+ total = response.total;
+ collectionFlows = response.collectionFlows;
+ }
+ const payerTypes: IPayerType[] = await this.payerTypeRepository
+ .getPayerTypesByCollectionFlowIds(collectionFlows.map((collectionFlow:
+ ICollectionFlow) => collectionFlow.id));
+ const payerTypesGroupByCollectionFlow: { [k: string]: IPayerType[] } =
+ groupBy(payerTypes, 'collectionFlow');
+ return {
+ total,
+ items: collectionFlows.map((collectionFlow: ICollectionFlow) => ({
+ flowName: collectionFlow.flowName,
+ collectionFlowId: collectionFlow.id,
+ payerTypes: (payerTypesGroupByCollectionFlow[collectionFlow.id] ||
+ []).map((payerType: IPayerType) => payerType.payer_name),
+ })),
+ };
+ }
+
+ async getCollectionTasksByFilters(user: any, filters:
+ ICollectionTasksFilters): Promise<any> {
+ let facilityIds: number[] = [];
+ if (user.isAllFacilities) {
+ const facilities = await
+ this.facilityRepository.getChainFacilities(user.chain);
+ facilityIds = facilities.map((facility: IFacility) => facility.id);
+ } else {
+ facilityIds = user.facilities.map(Number);
+ }
+
+ const {items, total} = await
+ this.collectionTaskRepository.getCollectionTasksByFilters(user.id, facilityIds,
+ filters);
+ const residentIds = items
+ .filter((item: ICollectionTask) => !!(item.resident && (item.resident as
+IResident).id))
+ .map((item: ICollectionTask) => (item.resident as IResident).id);
+ const transactionsGroupByResident: { [k: string]:
+ ITransactionEffectiveDate[] } = groupBy(
+ await this.transactionEffectiveDateRepository
+.getTransactionsByResidentIds(residentIds),
+ 'resident'
+ );
+ return {
+   items: items.map((item: ICollectionTask) => {
+ return {
+ ...item,
+ due: (transactionsGroupByResident[(item.resident as IResident).id] ||
+ [])
+ .reduce((acc: number, transaction: ITransactionEffectiveDate) =>
+plus(transaction.remainingAmount, acc), 0),
+ };
+ }),
+ total,
+ };
+ }
+
+
+ async getCollectionTasksWithAgingByFilters(user: any, filters:
+ ICollectionTasksFilters): Promise<any> {
+ let facilityIds: number[];
+const {
+ facilities,
+ sort
+ } = filters;
+
+ if (user.isAllFacilities) {
+ const facilitiesList = await
+ this.facilityRepository.getChainFacilities(user.chain);
+ facilityIds = facilitiesList.map((facility: IFacility) => facility.id);
+ } else {
+facilityIds = user.facilities.map(Number);
+ }
+
+ if (facilities && facilities.length) {
+   facilityIds = facilities.filter((item: number) =>
+ facilityIds.includes(Number(item)));
+ }
+ filters.facilities = facilityIds;
+
+ // const {items, total} = await
+this.collectionTaskRepository.getCollectionTasksByFilters(user.id, facilityIds,
+ filters);
+ const {residents, total} = await
+ this.residentRepository.getResidentsFilteredList({...filters, residentIds:
+ filters.residents}, user.chain);
+ const residentIds = residents.map((item: IResident) => item.id);
+ const aging = await this.transactionsService.getAging(residentIds, filters);
+ const response: any = {
+ items: residents.map((item: IResident) => {
+ return {
+...item,
+ agingData: aging.data[(item as IResident).id] || null,
+ grandTotal: aging.data[(item as IResident).id]
+ // tslint:disable-next-line:no-shadowed-variable
+ ? Object.values(aging.data[(item as IResident).id]).reduce((total:
+ number, item: any) => plus(total, item.total), 0)
+ : 0,
+ payerTypesMap: aging.payerTypesMap[(item as IResident).id] || null,
+ };
+ }),
+transactionEffectiveDates: aging.transactionEffectiveDates,
+ total,
+ };
+
+response.items = response.items.filter((item: any) => item.agingData !==
+ null);
+ response.total = response.items.length;
+
+ if (sort) {
+ switch (sort) {
+case 'resident':
+ response.items.sort((a, b) => {
+ if (a.lastName < b.lastName) {
+ return -1;
+ } else if (a.lastName > b.lastName) {
+ return 1;
+ }
+ return 0;
+ });
+ break;
+case 'status':
+ response.items.sort((a, b) => {
+ if (a.status < b.status) {
+ return -1;
+ } else if (a.status > b.status) {
+
+ return 1;
+ }
+ return 0;
+ });
+ break;
+case 'facility':
+ response.items.sort((a, b) => {
+ if (a.facility.name < b.facility.name) {
+ return -1;
+ } else if (a.facility.name > b.facility.name) {
+ return 1;
+ }
+ return 0;
+ });
+ break;
+ case 'balance':
+ response.items.sort((a, b) => b.grandTotal - a.grandTotal);
+ break;
+ }
+ }
+
+ return response;
+ }
+
+ async runCollectionFlow(flow: any) {
+ const params = {
+ action: EFunctionsActions.RUN_COLLECTION_FLOW,
+ facilityId: flow.facility
+ };
+ await sendWorkersRequest({ params });
+ return;
+ }
+
+ async runCollectionFlows() {
+ const flows: ICollectionFlow[] = await
+ this.collectionFlowRepository.getAllFlows();
+ const promised = [];
+ let facilities = [];
+ for (const flow of flows) {
+ facilities.push(flow.facility);
+ }
+ facilities = uniq(facilities);
+ for (const facility of facilities) {
+ promised.push(this.runCollectionFlow({ facility }));
+ }
+ for (let i = 0; i < promised.length; i += ) {
+ await Promise.all(promised.slice(i, i + ));
+ }
+ }
+
+ private async getCollectionFlowRules(flowId: number) {
+ const rules: ICollectionFlowOnRule[] = sortBy(await
+ this.collectionFlowOnRuleRepository.getFlowRules(flowId), (rule:
+ ICollectionFlowOnRule) => (
+ -rule.timeframe
+ ));
+ const changeStatusToDelinquentRule: ICollectionFlowOnRule =
+ rules.find((rule: ICollectionFlowOnRule) => (
+ rule.flowActionType === ECollectionFlowActions.CHANGE_STATUS_TO_DELINQUENT
+ ));
+ const changeStatusToDueRule: ICollectionFlowOnRule = rules.find((rule:
+ ICollectionFlowOnRule) => (
+ rule.flowActionType === ECollectionFlowActions.CHANGE_STATUS_TO_DUE
+ ));
+ const changeStatusToOverDueRule: ICollectionFlowOnRule = rules.find((rule:
+ ICollectionFlowOnRule) => (
+ rule.flowActionType === ECollectionFlowActions.CHANGE_STATUS_TO_OVERDUE
+ ));
+ const addToCollectionRule: ICollectionFlowOnRule = rules.find((rule:
+
+ ICollectionFlowOnRule) => (
+ rule.flowActionType === ECollectionFlowActions.ADD_TO_COLLECTION
+ ));
+ const changeStatusToWrittenOff: ICollectionFlowOnRule = rules.find((rule:
+ ICollectionFlowOnRule) => (
+ rule.flowActionType ===
+ ECollectionFlowActions.CHANGE_STATUS_TO_WRITTEN_OFF
+ ));
+ const changeStatusToWrittenOffCC: ICollectionFlowOnRule = rules.find((rule:
+ ICollectionFlowOnRule) => (
+ rule.flowActionType ===
+ ECollectionFlowActions.CHANGE_STATUS_TO_WRITTEN_OFF_AND_CEASE_COLLECTIONS
+ ));
+ return {
+ rules,
+ changeStatusToDelinquentRule,
+ changeStatusToDueRule,
+ changeStatusToOverDueRule,
+ addToCollectionRule,
+ changeStatusToWrittenOff,
+ changeStatusToWrittenOffCC
+ };
+ }
+
+ async setExcludeFromCollection(resident: IResident, inCollections: boolean =
+ false) {
+ await this.residentRepository.updateResident(resident.id, { inCollections
+ });
+ await this.collectionTaskRepository.inactivateResidentTasks(resident.id);
+ await this.collectionHistoryRepository.createHistory({
+ facility: resident.facility as number,
+ resident,
+ type: ECollectionHistoryType.COLLECTION,
+ eventType: 'Removed from Collection',
+ eventDetail: `Resident was removed from collections by the system`,
+ });
+ }
+ }
